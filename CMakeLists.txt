@@ -90,4 +90,16 @@ if(RTO119_BUILD_TESTS)
         juce::juce_audio_utils
         juce::juce_dsp)
     add_test(NAME processor_tests COMMAND rto119_processor_tests)
+
+    # CPU measurement (D1P-23). Not a ctest: timings depend on the machine. CI runs it and
+    # prints the numbers in the build log.
+    add_executable(rto119_cpu_bench tests/cpu_bench.cpp)
+    target_include_directories(rto119_cpu_bench PRIVATE
+        src
+        $<TARGET_PROPERTY:RTO119,JUCE_GENERATED_SOURCES_DIRECTORY>)
+    target_link_libraries(rto119_cpu_bench PRIVATE
+        RTO119
+        juce::juce_audio_plugin_client
+        juce::juce_audio_utils
+        juce::juce_dsp)
 endif()

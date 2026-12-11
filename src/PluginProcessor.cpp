@@ -1,6 +1,7 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
 
+#include <algorithm>
 #include <cmath>
 
 namespace
@@ -108,6 +109,13 @@ void RTO119Processor::prepareToPlay (double sampleRate, int samplesPerBlock)
     iron.prepare (fourX);
 
     dryBuffer.setSize (2, maxBlock, false, false, true);
+    inputBuffer.setSize (2, maxBlock, false, false, true);
+    bypassRamp.assign (static_cast<size_t> (maxBlock), 0.0f);
+
+    // 20 ms linear bypass crossfade (D1P-23). Starts at the saved state, so a session that
+    // loads bypassed does not fade out on the first block.
+    bypassMix.reset (sampleRate, 0.02);
+    bypassMix.setCurrentAndTargetValue (bypassParam->load() > 0.5f ? 1.0f : 0.0f);
     dryRing.assign (static_cast<size_t> (2 * ironLatencySamples), 0.0f);
     dryPos[0] = 0;
     dryPos[1] = 0;
@@ -137,49 +145,14 @@ void RTO119Processor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
     for (auto ch = getTotalNumInputChannels(); ch < getTotalNumOutputChannels(); ++ch)
         buffer.clear (ch, 0, buffer.getNumSamples());
 
-    // Bypass (D1P-22): the core is skipped, but the output still goes through the same
-    // latency alignment, so the bypassed output is delayed by D just like the active one.
     const bool bypassed = bypassParam->load() > 0.5f;
-
-    if (bypassed)
-    {
-        meterGainDb = 0.0f;
-        meterAboveThreshold = false;
-    }
-    else
-    {
-        rto119::Parameters p;
-        p.amount      = amountParam->load();
-        p.thresholdDb = thresholdParam->load();
-        p.mode        = modeParam->load() > 0.5f ? rto119::Mode::AboveThreshold : rto119::Mode::Linear;
-        p.outputDb    = outputParam->load();
-        p.stereoLink  = linkParam->load() > 0.5f;
-        core.setParameters (p);
-
-        core.process (buffer.getArrayOfWritePointers(),
-                      juce::jmin (2, getTotalNumOutputChannels()),
-                      buffer.getNumSamples());
-    }
-
-    processOutput (buffer, bypassed);
-
-    if (! bypassed)
-    {
-        meterGainDb = core.getGainDb();
-        meterLevelDb = core.getLevelDb();
-        meterAboveThreshold = core.isAboveThreshold();
-    }
+    processAll (buffer, bypassed);
 }
 
-// Output stage (D1P-21 Iron, D1P-22 latency). NOT PART OF THE ORIGINAL 119 for Iron.
-// Real-time safe: no allocation, no locks, no I/O.
-//
-// Per block:
-//   - The Iron (wet) path runs only while the mix is moving or above 0. When it is off
-//     and fully faded out, the oversampler is skipped (cheap).
-//   - The dry path always runs: the signal is delayed by exactly D samples. So the output
-//     is always D samples late, with Iron on, off, or bypassed.
-//   - Crossfade: out = dryDelayed + (wetAligned - dryDelayed) * mix.
+// Host-side bypass (hosts that do not use getBypassParameter). The host switches the
+// audio itself here, so the bypass is applied at once, with no fade: the output is the
+// input delayed by D. When the host calls processBlock again, the bypass fades out over
+// 20 ms from the parameter's value.
 void RTO119Processor::processBlockBypassed (juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
 {
     juce::ScopedNoDenormals noDenormals;
@@ -187,16 +160,37 @@ void RTO119Processor::processBlockBypassed (juce::AudioBuffer<float>& buffer, ju
     for (auto ch = getTotalNumInputChannels(); ch < getTotalNumOutputChannels(); ++ch)
         buffer.clear (ch, 0, buffer.getNumSamples());
 
-    meterGainDb = 0.0f;
-    meterAboveThreshold = false;
-    processOutput (buffer, true);
+    bypassMix.setCurrentAndTargetValue (1.0f);
+    processAll (buffer, true);
 }
 
-void RTO119Processor::processOutput (juce::AudioBuffer<float>& buffer, bool bypassed)
+// Signal path for one block. Real-time safe: no allocation, no locks, no I/O.
+//
+//   1. Compander (always runs, also while bypassed, so the detector stays current).
+//   2. Bypass crossfade (D1P-23): c = x + (compander(x) - x) * (1 - b), b ramps 0 to 1
+//      over 20 ms. The compander has no latency, so x and compander(x) line up.
+//   3. Output stage (D1P-21 Iron, D1P-22 latency): the dry path delays c by exactly D
+//      samples; the Iron (wet) path is aligned to D. Iron mix = ironMix * (1 - b), so
+//      bypass also fades the Iron color out. Fully bypassed, the output is the input
+//      delayed by D, bit for bit.
+//   - The Iron path runs only while its effective mix is moving or above 0. When it is
+//     off and fully faded out (or the plugin is fully bypassed), the oversampler is
+//     skipped (cheap).
+void RTO119Processor::processAll (juce::AudioBuffer<float>& buffer, bool bypassed)
 {
+    rto119::Parameters p;
+    p.amount      = amountParam->load();
+    p.thresholdDb = thresholdParam->load();
+    p.mode        = modeParam->load() > 0.5f ? rto119::Mode::AboveThreshold : rto119::Mode::Linear;
+    p.outputDb    = outputParam->load();
+    p.stereoLink  = linkParam->load() > 0.5f;
+    core.setParameters (p);
+
+    bypassMix.setTargetValue (bypassed ? 1.0f : 0.0f);
     ironMix.setTargetValue (ironParam->load() > 0.5f ? 1.0f : 0.0f);
 
-    const bool wetNeeded = ironMix.isSmoothing() || ironMix.getCurrentValue() > 0.0f;
+    const bool fullyBypassed = ! bypassMix.isSmoothing() && bypassMix.getCurrentValue() >= 1.0f;
+    const bool wetNeeded = (ironMix.isSmoothing() || ironMix.getCurrentValue() > 0.0f) && ! fullyBypassed;
 
     // Iron is starting from zero (mix moving up from 0 after being idle). Clear the
     // oversampler, the fractional delay and the IIR filter, so no stale state is used.
@@ -210,23 +204,80 @@ void RTO119Processor::processOutput (juce::AudioBuffer<float>& buffer, bool bypa
     }
     wetRunning = wetNeeded;
 
-    if (ironMaxBlock <= 0)
-        return;
+    // While fully bypassed the Iron path is idle; keep its fade moving so a change made
+    // during bypass is complete when the bypass is released.
+    if (! wetNeeded && ironMix.isSmoothing())
+        ironMix.skip (buffer.getNumSamples());
 
-    // A host may send a block larger than prepared. Process it in chunks of the
-    // prepared size. Every stateful part (oversampler, fractional delay, dry ring)
-    // carries its state across chunks, so the chunks join without a gap.
-    const int total = buffer.getNumSamples();
-    for (int start = 0; start < total; start += ironMaxBlock)
-        processOutputChunk (buffer, start, juce::jmin (ironMaxBlock, total - start), wetNeeded, bypassed);
+    if (ironMaxBlock > 0)
+    {
+        // A host may send a block larger than prepared. Process it in chunks of the
+        // prepared size. Every stateful part (compander, oversampler, fractional delay,
+        // dry ring, both fades) carries its state across chunks, so the chunks join
+        // without a gap.
+        const int total = buffer.getNumSamples();
+        for (int start = 0; start < total; start += ironMaxBlock)
+            processChunk (buffer, start, juce::jmin (ironMaxBlock, total - start), wetNeeded);
+    }
+
+    if (bypassed)
+    {
+        meterGainDb = 0.0f;
+        meterAboveThreshold = false;
+    }
+    else
+    {
+        meterGainDb = core.getGainDb();
+        meterLevelDb = core.getLevelDb();
+        meterAboveThreshold = core.isAboveThreshold();
+    }
 }
 
-void RTO119Processor::processOutputChunk (juce::AudioBuffer<float>& buffer, int start, int len,
-                                          bool wetNeeded, bool bypassed)
+void RTO119Processor::processChunk (juce::AudioBuffer<float>& buffer, int start, int len, bool wetNeeded)
 {
     const int numCh = juce::jmin (2, buffer.getNumChannels());
 
-    // Unprocessed signal for the dry path (and the input to the Iron path).
+    // Keep the unprocessed input for the bypass crossfade.
+    for (int ch = 0; ch < numCh; ++ch)
+        inputBuffer.copyFrom (ch, 0, buffer, ch, start, len);
+
+    float* chans[2] = { nullptr, nullptr };
+    for (int ch = 0; ch < numCh; ++ch)
+        chans[ch] = buffer.getWritePointer (ch, start);
+    core.process (chans, numCh, len);
+
+    if (bypassMix.isSmoothing())
+    {
+        for (int i = 0; i < len; ++i)
+        {
+            const float b = bypassMix.getNextValue();
+            bypassRamp[static_cast<size_t> (i)] = b;
+            for (int ch = 0; ch < numCh; ++ch)
+            {
+                const float x = inputBuffer.getSample (ch, i);
+                chans[ch][i] = x + (chans[ch][i] - x) * (1.0f - b);
+            }
+        }
+    }
+    else
+    {
+        // Settled: exact copies, so active and bypassed outputs are bit exact.
+        const float b = bypassMix.getCurrentValue();
+        std::fill (bypassRamp.begin(), bypassRamp.begin() + len, b);
+        if (b >= 1.0f)
+            for (int ch = 0; ch < numCh; ++ch)
+                buffer.copyFrom (ch, start, inputBuffer, ch, 0, len);
+    }
+
+    processOutputChunk (buffer, start, len, wetNeeded);
+}
+
+void RTO119Processor::processOutputChunk (juce::AudioBuffer<float>& buffer, int start, int len,
+                                          bool wetNeeded)
+{
+    const int numCh = juce::jmin (2, buffer.getNumChannels());
+
+    // Signal for the dry path (and the input to the Iron path).
     for (int ch = 0; ch < numCh; ++ch)
         dryBuffer.copyFrom (ch, 0, buffer, ch, start, len);
 
@@ -256,17 +307,20 @@ void RTO119Processor::processOutputChunk (juce::AudioBuffer<float>& buffer, int 
         }
     }
 
-    // Output: crossfade from dry (delayed) to wet (aligned). Bypass outputs the dry path only.
+    // Output: crossfade from dry (delayed) to wet (aligned). The Iron mix is scaled by
+    // (1 - bypass), so a full bypass gives the dry path only. The bypass value of sample i
+    // is used for output sample i (D samples later than the input it was computed for);
+    // across a 20 ms fade the 4-sample offset is inaudible.
     if (wetNeeded)
     {
         for (int i = 0; i < len; ++i)
         {
-            const float mix = ironMix.getNextValue();
+            const float mix = ironMix.getNextValue() * (1.0f - bypassRamp[static_cast<size_t> (i)]);
             for (int ch = 0; ch < numCh; ++ch)
             {
                 const float dry = dryBuffer.getSample (ch, i);
                 const float wet = buffer.getSample (ch, start + i);
-                buffer.setSample (ch, start + i, bypassed ? dry : dry + (wet - dry) * mix);
+                buffer.setSample (ch, start + i, dry + (wet - dry) * mix);
             }
         }
     }

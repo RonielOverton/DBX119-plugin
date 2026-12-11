@@ -9,8 +9,9 @@
 //   - MODE: LINEAR acts on the whole range; ABOVE THRESHOLD acts only on
 //     signal above the threshold. The red LED shows when the level is above
 //     the threshold, in ABOVE THRESHOLD mode only (119 supplement).
-//   - RMS detection. Attack typically 12 ms; release follows the signal
-//     envelope up to 180 dB/s.
+//   - RMS detection. Attack typically 12 ms to 65 % of the final value; the
+//     initial attack on a steep edge is fast but limited to 50 dB/ms (measured
+//     at 1.4 expansion). Release follows the signal envelope up to 180 dB/s.
 //   - Stereo link: one detector measures the sum of the two signals, L + R,
 //     as the hardware does (R5 and R15 sum into one RMS detector). The detector
 //     input is preceded by a first-order high-pass at about 31 Hz (C11, R4,
@@ -73,6 +74,13 @@ public:
     {
         float attackMs = 12.0f;          // RMS integrator time constant
         float releaseDbPerSec = 180.0f;  // fastest fall of the detected level
+        // Fastest rise of the detected level, for steep edges (D1P-23). Manual [M] p.15:
+        // "50 dB/ms maximum initial attack rate at 1.4 expansion". ASSUMPTION: the 50 dB/ms
+        // is the gain change. At slope 1.4 the gain moves 0.4 dB per detector dB, so the
+        // detector may rise at 50 / 0.4 = 125 dB/ms: 12.5 dB in the first 100 us. The other
+        // readings (output level, detector level) give 35.7 or 50 dB/ms; calibration
+        // (D1P-13) decides. 0 disables the limit.
+        float maxAttackDbPerMs = 125.0f;
         float maxBoostDb = 24.0f;
         float maxCutDb = 60.0f;
         float levelFloorDb = -80.0f;     // detector ignores anything quieter
@@ -95,6 +103,9 @@ public:
         attackCoeff = coeffFor (tuning.attackMs);
         smoothCoeff = coeffFor (tuning.smoothingMs);
         releaseStepDb = tuning.releaseDbPerSec / static_cast<float> (fs);
+        attackStepDb = tuning.maxAttackDbPerMs > 0.0f
+                           ? tuning.maxAttackDbPerMs * 1000.0f / static_cast<float> (fs)
+                           : 1.0e9f;
         hpAlpha = onePoleAlpha (tuning.detectorHighPassHz);
         inHpAlpha = onePoleAlpha (tuning.inputHighPassHz);
         reset();
@@ -229,13 +240,16 @@ private:
         return onePoleHighPass (inHpAlpha, inHpIn[c], inHpOut[c], x);
     }
 
-    // RMS detector: one-pole mean-square integrator for the attack, then the
-    // fall of the dB level is limited to the release rate.
+    // RMS detector: one-pole mean-square integrator for the attack. On a steep
+    // edge the mean square, read in dB, jumps up fast in the first samples; the
+    // rise of the dB level is limited to the maximum attack rate, and its fall to
+    // the release rate. Both limits are per second, so they do not depend on the
+    // sample rate.
     float detect (int c, float squared) noexcept
     {
         power[c] += attackCoeff * (squared - power[c]);
         const float instDb = std::max (powerToDb (power[c]), tuning.levelFloorDb);
-        levelDb[c] = std::max (instDb, levelDb[c] - releaseStepDb);
+        levelDb[c] = std::clamp (instDb, levelDb[c] - releaseStepDb, levelDb[c] + attackStepDb);
         return levelDb[c];
     }
 
@@ -250,7 +264,7 @@ private:
     double fs = 44100.0;
     Tuning tuning {};
     Parameters target {};
-    float attackCoeff = 1.0f, smoothCoeff = 1.0f, releaseStepDb = 0.0f;
+    float attackCoeff = 1.0f, smoothCoeff = 1.0f, releaseStepDb = 0.0f, attackStepDb = 1.0e9f;
     float power[2] {};
     float levelDb[2] { -80.0f, -80.0f };
     float hpAlpha = 1.0f;

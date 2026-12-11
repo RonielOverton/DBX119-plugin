@@ -33,6 +33,11 @@ jobs:
         run: cmake --build build --config Release --parallel 4
       - name: Run processor tests
         run: ctest --test-dir build --output-on-failure -C Release
+      - name: CPU measurement (information only)
+        shell: bash
+        run: |
+          bench=$(find build -type f \( -name rto119_cpu_bench -o -name rto119_cpu_bench.exe \) | head -n 1)
+          "$bench"
       - name: Upload VST3
         uses: actions/upload-artifact@v4
         with:
