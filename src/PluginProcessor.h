@@ -64,10 +64,11 @@ public:
     std::atomic<bool>  meterAboveThreshold { false };
 
 private:
-    // Output stage (D1P-22): Iron crossfade plus latency alignment. Runs on every block.
-    void processOutput (juce::AudioBuffer<float>& buffer, bool bypassed);
-    void processOutputChunk (juce::AudioBuffer<float>& buffer, int start, int len,
-                             bool wetNeeded, bool bypassed);
+    // Signal path for one block: compander with the bypass crossfade (D1P-23), then the
+    // output stage (D1P-22): Iron crossfade plus latency alignment. Runs on every block.
+    void processAll (juce::AudioBuffer<float>& buffer, bool bypassed);
+    void processChunk (juce::AudioBuffer<float>& buffer, int start, int len, bool wetNeeded);
+    void processOutputChunk (juce::AudioBuffer<float>& buffer, int start, int len, bool wetNeeded);
     void processIronWet (juce::AudioBuffer<float>& buffer, int start, int len, int numCh);
 
     rto119::CompanderCore core;
@@ -79,6 +80,12 @@ private:
     juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> ironMix;
     juce::AudioBuffer<float> dryBuffer;   // preallocated in prepareToPlay, 2 x samplesPerBlock
     int ironMaxBlock = 0;                 // largest block the stage is prepared for
+
+    // Bypass crossfade (D1P-23). 0 = active, 1 = bypassed, 20 ms linear ramp. The compander
+    // keeps running while bypassed, so its detector is current when the bypass is released.
+    juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> bypassMix;
+    juce::AudioBuffer<float> inputBuffer;    // unprocessed input chunk, 2 x samplesPerBlock
+    std::vector<float> bypassRamp;           // bypass mix per sample of the chunk, samplesPerBlock
     std::atomic<float>* ironParam = nullptr;
 
     // Latency alignment (D1P-22). L = oversampler latency (fractional), D = reported

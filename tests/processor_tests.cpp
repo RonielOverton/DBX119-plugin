@@ -31,7 +31,7 @@ int g_failures = 0;
     } while (0)
 
 constexpr double kPi = 3.14159265358979323846;
-constexpr double kFs = 48000.0;
+double g_fs = 48000.0;   // host sample rate for the current test (set in main)
 constexpr int kBlock = 512;
 
 // Sets a parameter through the APVTS, using the normalised value the host would send.
@@ -47,7 +47,7 @@ std::vector<float> sine (double freq, double dbfs, int n)
     std::vector<float> x (static_cast<size_t> (n));
     const double amp = std::pow (10.0, dbfs / 20.0);
     for (int i = 0; i < n; ++i)
-        x[static_cast<size_t> (i)] = static_cast<float> (amp * std::sin (2.0 * kPi * freq * i / kFs));
+        x[static_cast<size_t> (i)] = static_cast<float> (amp * std::sin (2.0 * kPi * freq * i / g_fs));
     return x;
 }
 
@@ -109,10 +109,10 @@ double referenceOversamplerLatency()
 void testLatencyReported (int& outD)
 {
     RTO119Processor p;
-    p.prepareToPlay (kFs, kBlock);
+    p.prepareToPlay (g_fs, kBlock);
 
     // g: DC group delay of the Iron stage's 40 kHz pole, at the host rate (see PluginProcessor.cpp).
-    const double fourX = kFs * 4.0;
+    const double fourX = g_fs * 4.0;
     const double a = 1.0 - std::exp (-2.0 * kPi * rto119::IronStage::kHighCornerHz / fourX);
     const double g = (1.0 - a) / a / 4.0;
 
@@ -140,7 +140,7 @@ void testLatencyReported (int& outD)
 void testIronOffBitExact (int D)
 {
     RTO119Processor p;
-    p.prepareToPlay (kFs, kBlock);
+    p.prepareToPlay (g_fs, kBlock);
     setParam (p, ParamIDs::amount, 0.0f);
     setParam (p, ParamIDs::threshold, -20.0f);
     setParam (p, ParamIDs::mode, 0.0f);
@@ -149,13 +149,13 @@ void testIronOffBitExact (int D)
     setParam (p, ParamIDs::iron, 0.0f);
     setParam (p, ParamIDs::bypass, 0.0f);
 
-    const int N = static_cast<int> (kFs);   // 1 s
+    const int N = static_cast<int> (g_fs);   // 1 s
     std::vector<float> in = sine (1000.0, -20.0, N);
     std::vector<float> o0, o1;
     runAll (p, in, kBlock, o0, o1);
 
     rto119::CompanderCore core;
-    core.prepare (kFs);
+    core.prepare (g_fs);
     rto119::Parameters cp;
     cp.amount = 0.0f;
     cp.thresholdDb = -20.0f;
@@ -194,12 +194,12 @@ void testIronOffBitExact (int D)
 void testAlignment ()
 {
     RTO119Processor pOff, pOn;
-    pOff.prepareToPlay (kFs, kBlock);
-    pOn.prepareToPlay (kFs, kBlock);
+    pOff.prepareToPlay (g_fs, kBlock);
+    pOn.prepareToPlay (g_fs, kBlock);
     setParam (pOff, ParamIDs::iron, 0.0f);
     setParam (pOn, ParamIDs::iron, 1.0f);
 
-    const int N = static_cast<int> (2 * kFs);
+    const int N = static_cast<int> (2 * g_fs);
     std::vector<float> in = sine (1000.0, -40.0, N);
     std::vector<float> off0, off1, on0, on1;
     runAll (pOff, in, kBlock, off0, off1);
@@ -217,7 +217,7 @@ void testAlignment ()
     const double relDb = 20.0 * std::log10 (rmsDiff / rmsOff);
 
     // Analytic error for a misalignment of 3.42 samples: |1 - exp(-j w tau)| = 2 sin(pi f tau).
-    const double misDb = 20.0 * std::log10 (2.0 * std::sin (kPi * 1000.0 * 3.42 / kFs));
+    const double misDb = 20.0 * std::log10 (2.0 * std::sin (kPi * 1000.0 * 3.42 / g_fs));
 
     std::printf ("info: alignment, Iron on vs off, last 1 s: rel error = %.2f dB (target < -40 dB)\n", relDb);
     std::printf ("info: analytic error for a 3.42-sample misalignment at 1 kHz = %.2f dB (test would show this if misaligned)\n", misDb);
@@ -229,7 +229,7 @@ void testAlignment ()
 void testCrossfade ()
 {
     RTO119Processor p;
-    p.prepareToPlay (kFs, kBlock);
+    p.prepareToPlay (g_fs, kBlock);
     setParam (p, ParamIDs::iron, 0.0f);
 
     const int sw = 47 * kBlock;           // 0.5 s, on a block boundary (24064 samples)
@@ -241,7 +241,7 @@ void testCrossfade ()
     setParam (p, ParamIDs::iron, 1.0f);
     runBlocks (p, in, sw, N, kBlock, o0, o1);
 
-    const int win = static_cast<int> (0.005 * kFs);   // 5 ms = 240 samples
+    const int win = static_cast<int> (0.005 * g_fs);   // 5 ms = 240 samples
     const double before = rmsRange (o0, sw - win, sw);
     std::printf ("info: crossfade RMS before switch (5 ms) = %.5f\n", before);
 
@@ -257,11 +257,13 @@ void testCrossfade ()
 }
 
 // (e) Bypass: an impulse in gives an impulse out at sample D.
+// The bypass parameter is set before prepareToPlay (a session loaded bypassed), so the
+// bypass is already settled and no fade runs.
 void testBypass (int D)
 {
     RTO119Processor p;
-    p.prepareToPlay (kFs, kBlock);
     setParam (p, ParamIDs::bypass, 1.0f);
+    p.prepareToPlay (g_fs, kBlock);
 
     const int N = 1024;
     std::vector<float> in (static_cast<size_t> (N), 0.0f);
@@ -274,15 +276,15 @@ void testBypass (int D)
         if (o0[static_cast<size_t> (n)] != 0.0f)
             ++nonzero;
 
-    std::printf ("info: bypass impulse: out[D] = %g, nonzero samples = %d, latency = %d\n",
-                 static_cast<double> (o0[static_cast<size_t> (D)]), nonzero, p.getLatencySamples());
+    std::printf ("info: %.1f kHz bypass impulse: out[D] = %g, nonzero samples = %d, latency = %d\n",
+                 g_fs / 1000.0, static_cast<double> (o0[static_cast<size_t> (D)]), nonzero, p.getLatencySamples());
     CHECK (o0[static_cast<size_t> (D)] == 1.0f);
     CHECK (nonzero == 1);
     CHECK (p.getLatencySamples() == D);
 
     // Host-side bypass path (processBlockBypassed) must give the same D-sample delay.
     RTO119Processor h;
-    h.prepareToPlay (kFs, kBlock);
+    h.prepareToPlay (g_fs, kBlock);
     juce::AudioBuffer<float> buf (2, N);
     buf.clear();
     buf.setSample (0, 0, 1.0f);
@@ -304,8 +306,8 @@ void testBypass (int D)
 void testOversizedBlock ()
 {
     RTO119Processor a, b;
-    a.prepareToPlay (kFs, kBlock);
-    b.prepareToPlay (kFs, kBlock);
+    a.prepareToPlay (g_fs, kBlock);
+    b.prepareToPlay (g_fs, kBlock);
     setParam (a, ParamIDs::iron, 1.0f);
     setParam (b, ParamIDs::iron, 1.0f);
 
@@ -330,6 +332,94 @@ void testOversizedBlock ()
     CHECK (maxDiff <= 1e-6f);
 }
 
+// (g) D1P-23: bypass toggled on a running signal fades over 20 ms, with no click.
+// Heavy compression (infinite ratio, threshold -40 dBFS, Linear mode) on a 1 kHz sine at
+// -6 dBFS, so the processed and bypassed levels differ by about 34 dB. A hard switch at
+// a random point of the cycle would jump by up to the sine's amplitude. The test passes
+// when no sample-to-sample step is larger than the steepest step of the bypassed sine
+// itself (plus 2 %). Run with Iron off and on.
+// After the fade the output is the input delayed by D, bit for bit; and releasing the
+// bypass fades back to the processed signal, also without a click.
+void testBypassFade (int D, bool ironOn)
+{
+    RTO119Processor p;
+    setParam (p, ParamIDs::amount, -1.0f);
+    setParam (p, ParamIDs::threshold, -40.0f);
+    setParam (p, ParamIDs::mode, 0.0f);
+    setParam (p, ParamIDs::iron, ironOn ? 1.0f : 0.0f);
+    setParam (p, ParamIDs::bypass, 0.0f);
+    p.prepareToPlay (g_fs, kBlock);
+
+    const int sec = static_cast<int> (g_fs);
+    const int onAt = sec / 2 + 137;            // not on a block edge
+    const int offAt = onAt + sec / 5;          // 200 ms later
+    const int N = offAt + sec / 5;
+    const int fadeLen = static_cast<int> (std::lround (0.02 * g_fs));
+    // The bypass switches at a block edge. Put a peak of the sine at the edge where it
+    // switches on, so that a hard switch there would give the largest jump.
+    const int onEdgeExpected = ((onAt + kBlock - 1) / kBlock) * kBlock;
+    const double amp = std::pow (10.0, -6.0 / 20.0);
+    std::vector<float> in (static_cast<size_t> (N));
+    for (int n = 0; n < N; ++n)
+        in[static_cast<size_t> (n)] = static_cast<float> (amp * std::cos (2.0 * kPi * 1000.0 * (n - onEdgeExpected) / g_fs));
+    std::vector<float> o0 (in.size(), 0.0f), o1 (in.size(), 0.0f);
+
+    // Block size 512 with the toggles inside a block: they take effect at the next block.
+    // Run block by block and flip the parameter at the first block edge after each point.
+    bool onDone = false, offDone = false;
+    int onEdge = 0, offEdge = 0;
+    for (int start = 0; start < N; start += kBlock)
+    {
+        if (! onDone && start >= onAt)  { setParam (p, ParamIDs::bypass, 1.0f); onDone = true; onEdge = start; }
+        if (! offDone && start >= offAt) { setParam (p, ParamIDs::bypass, 0.0f); offDone = true; offEdge = start; }
+        runBlocks (p, in, start, juce::jmin (N, start + kBlock), kBlock, o0, o1);
+    }
+
+    CHECK (onEdge == onEdgeExpected);
+    const double sineStep = amp * 2.0 * std::sin (kPi * 1000.0 / g_fs);
+    double worstStep = 0.0;
+    for (int n = sec / 4; n < N; ++n)
+        worstStep = juce::jmax (worstStep, std::fabs (static_cast<double> (o0[static_cast<size_t> (n)])
+                                                       - o0[static_cast<size_t> (n - 1)]));
+
+    // Fade length: the output 10 ms into the fade is neither the processed nor the
+    // bypassed level (so it is a fade, not a switch).
+    const int mid = onEdge + D + fadeLen / 2;
+    const double rmsMid = rmsRange (o0, mid - 48, mid + 48);
+    const double rmsWet = rmsRange (o0, onEdge - 960, onEdge);
+    const double rmsDry = amp / std::sqrt (2.0);
+
+    // After the fade (plus D), fully bypassed: output equals input delayed by D, bit exact.
+    int mismatches = 0;
+    for (int n = onEdge + fadeLen + D + 1; n < offEdge; ++n)
+        if (o0[static_cast<size_t> (n)] != in[static_cast<size_t> (n - D)])
+            ++mismatches;
+
+    std::printf ("info: %.1f kHz bypass fade, Iron %s: worst step %.5f (sine step %.5f, a hard "
+                 "switch could step up to %.3f); RMS processed %.4f, mid-fade %.4f, bypassed %.4f; "
+                 "bypassed mismatches %d\n",
+                 g_fs / 1000.0, ironOn ? "on" : "off", worstStep, sineStep, amp, rmsWet, rmsMid, rmsDry, mismatches);
+
+    CHECK (worstStep <= sineStep * 1.02);
+    CHECK (rmsMid > rmsWet * 2.0 && rmsMid < rmsDry * 0.9);
+    CHECK (mismatches == 0);
+}
+
+// (h) Sample rates (D1P-23): latency, bypass and the bypass fade at 44.1, 48 and 96 kHz.
+// D can differ per rate only if the oversampler latency does; it must be 3 or 4 at each.
+void testAtSampleRate (double fs)
+{
+    g_fs = fs;
+    RTO119Processor p;
+    p.prepareToPlay (g_fs, kBlock);
+    const int D = p.getLatencySamples();
+    std::printf ("info: %.1f kHz reported latency D = %d\n", g_fs / 1000.0, D);
+    CHECK (D == 3 || D == 4);
+    testBypass (D);
+    testBypassFade (D, false);
+    testBypassFade (D, true);
+}
+
 } // namespace
 
 int main()
@@ -341,6 +431,11 @@ int main()
     testCrossfade();
     testBypass (D);
     testOversizedBlock();
+
+    // D1P-23: bypass fade, and the sample-rate set. 48 kHz again so every rate runs the
+    // same checks.
+    for (double fs : { 44100.0, 48000.0, 96000.0 })
+        testAtSampleRate (fs);
 
     std::printf ("%d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

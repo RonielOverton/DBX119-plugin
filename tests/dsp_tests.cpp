@@ -773,6 +773,232 @@ void testIronChannelsIndependent()
     CHECK (silentOutput);
 }
 
+// ---------------------------------------------------------------------------
+// D1P-23: fast attack on steep edges, and sample-rate independence.
+
+// Feeds `quietDb` for 0.5 s, then `loudDb` (1 kHz tones, RMS dBFS) one sample at a time,
+// and records the detected level after each sample of the loud part.
+std::vector<double> stepLevels (double fs, double quietDb, double loudDb, double loudSeconds,
+                                rto119::CompanderCore::Tuning tuning, double& levelBefore)
+{
+    rto119::CompanderCore core;
+    core.prepare (fs, tuning);
+    rto119::Parameters p;
+    p.amount = 0.4f;   // 1:1.4 expansion, the setting the attack spec is given for
+    p.thresholdDb = -20.0f;
+    core.setParameters (p);
+
+    const std::size_t quietN = static_cast<std::size_t> (0.5 * fs);
+    const std::size_t loudN = static_cast<std::size_t> (loudSeconds * fs);
+    const float aq = ampFromRmsDb (quietDb);
+    const float al = ampFromRmsDb (loudDb);
+    std::vector<double> levels;
+    levels.reserve (loudN);
+    levelBefore = 0.0;
+    for (std::size_t i = 0; i < quietN + loudN; ++i)
+    {
+        // The loud part starts at a sine peak (cosine from the edge), so the edge is steep.
+        const double t = static_cast<double> (i < quietN ? i : i - quietN) / fs;
+        float l = i < quietN ? static_cast<float> (aq * std::sin (2.0 * kPi * 1000.0 * t))
+                             : static_cast<float> (al * std::cos (2.0 * kPi * 1000.0 * t));
+        float r = l;
+        float* chans[2] = { &l, &r };
+        core.process (chans, 2, 1);
+        if (i + 1 == quietN)
+            levelBefore = core.getLevelDb ();
+        if (i >= quietN)
+            levels.push_back (core.getLevelDb ());
+    }
+    return levels;
+}
+
+// Steep edge, +60 dB: the detector rises fast, but never faster than the maximum attack
+// rate (125 dB/ms on the detector, see Tuning::maxAttackDbPerMs). At every sample rate.
+void testFastAttackSteepEdge()
+{
+    const double rates[] = { 44100.0, 48000.0, 96000.0 };
+    for (double fs : rates)
+    {
+        rto119::CompanderCore::Tuning t;
+        double before = 0.0;
+        const std::vector<double> lv = stepLevels (fs, -60.0, 0.0, 0.03, t, before);
+
+        const double perSampleLimit = t.maxAttackDbPerMs * 1000.0 / fs;
+        double worstRise = 0.0;
+        double prev = before;
+        for (double v : lv)
+        {
+            worstRise = std::max (worstRise, v - prev);
+            prev = v;
+        }
+        const std::size_t n100us = static_cast<std::size_t> (std::lround (1.0e-4 * fs));
+        const double rise100us = lv[n100us - 1] - before;
+        const double rise1ms = lv[static_cast<std::size_t> (std::lround (1.0e-3 * fs)) - 1] - before;
+
+        std::printf ("info: fast attack %.1f kHz, +60 dB edge: rise in 100 us %.2f dB, in 1 ms %.2f dB, "
+                     "worst per-sample rise %.4f dB (limit %.4f dB)\n",
+                     fs / 1000.0, rise100us, rise1ms, worstRise, perSampleLimit);
+
+        CHECK (worstRise <= perSampleLimit + 1.0e-3);
+        // Fast on a steep edge: the full rate is used for the whole first 100 us (12.5 dB at
+        // 125 dB/ms, rounded to whole samples: 4, 5 and 10 samples at 44.1, 48 and 96 kHz).
+        CHECK_NEAR (rise100us, static_cast<double> (n100us) * perSampleLimit, 0.05);
+        CHECK (rise100us >= 11.0);
+        // Then the RMS integrator takes over: most of the 60 dB within 1 ms, and the
+        // level settles within 1 dB of the input by 30 ms.
+        CHECK (rise1ms >= 30.0);
+        CHECK_NEAR (lv.back (), 0.0, 1.0);
+    }
+}
+
+// The limit is active: with it disabled, the same +60 dB edge rises faster than the limit.
+void testFastAttackLimitIsActive()
+{
+    rto119::CompanderCore::Tuning t;
+    t.maxAttackDbPerMs = 0.0f;   // disabled
+    double before = 0.0;
+    const std::vector<double> lv = stepLevels (kFs, -60.0, 0.0, 0.002, t, before);
+    double worstRise = 0.0;
+    double prev = before;
+    for (double v : lv)
+    {
+        worstRise = std::max (worstRise, v - prev);
+        prev = v;
+    }
+    const double limit = 125.0 * 1000.0 / kFs;
+    std::printf ("info: attack limit off: worst per-sample rise %.3f dB (limit when on %.3f dB)\n",
+                 worstRise, limit);
+    CHECK (worstRise > 2.0 * limit);
+}
+
+// Small steps are not slowed down by the limit: a +10 dB step follows the RMS integrator
+// (12 ms time constant) exactly as before. The level reaches 65 % of the step (in dB)
+// within 12 ms, at every sample rate, and the times agree across rates to 0.2 ms.
+void testAttackTimeSampleRates()
+{
+    const double rates[] = { 44100.0, 48000.0, 96000.0 };
+    double times[3] = { 0.0, 0.0, 0.0 };
+    for (int k = 0; k < 3; ++k)
+    {
+        const double fs = rates[k];
+        double before = 0.0;
+        const std::vector<double> lv = stepLevels (fs, -30.0, -20.0, 0.05, {}, before);
+        const double target = before + 0.65 * (-20.0 - before);
+        std::size_t idx = lv.size ();
+        for (std::size_t i = 0; i < lv.size (); ++i)
+            if (lv[i] >= target) { idx = i; break; }
+        times[k] = 1000.0 * static_cast<double> (idx + 1) / fs;
+        std::printf ("info: attack %.1f kHz, +10 dB step: 65 %% reached at %.3f ms\n", fs / 1000.0, times[k]);
+        CHECK (idx < lv.size ());
+        CHECK (times[k] <= 12.0);
+    }
+    CHECK (std::fabs (times[0] - times[1]) <= 0.2);
+    CHECK (std::fabs (times[1] - times[2]) <= 0.2);
+}
+
+// Steady-state gain, release rate, and both high-pass corners at 44.1, 48 and 96 kHz.
+void testSampleRates()
+{
+    const double rates[] = { 44100.0, 48000.0, 96000.0 };
+    for (double fs : rates)
+    {
+        const std::size_t sec = static_cast<std::size_t> (fs);
+
+        // Steady state: -10 dBFS in, slope 0.5, threshold -20: -15 dBFS out.
+        {
+            rto119::CompanderCore core;
+            core.prepare (fs);
+            rto119::Parameters p;
+            p.amount = -0.5f;
+            p.thresholdDb = -20.0f;
+            core.setParameters (p);
+            std::vector<float> l = makeSineAt (2 * sec, ampFromRmsDb (-10.0), 1000.0, fs);
+            std::vector<float> r = l;
+            runStereo (core, l, r);
+            const double out = rmsDb (l, 2 * sec - sec / 2, 2 * sec);
+            std::printf ("info: %.1f kHz steady state out %.3f dBFS (expected -15)\n", fs / 1000.0, out);
+            CHECK_NEAR (out, -15.0, 1.0);
+        }
+
+        // Release: after 1 s at -10 dBFS, silence. Average fall rate over 50 ms equals
+        // the 180 dB/s limit within 2 %, and no step is larger than the limit.
+        {
+            rto119::CompanderCore core;
+            core.prepare (fs);
+            rto119::Parameters p;
+            p.amount = -0.5f;
+            p.thresholdDb = -40.0f;
+            core.setParameters (p);
+            std::vector<float> l = makeSineAt (sec, ampFromRmsDb (-10.0), 1000.0, fs);
+            std::vector<float> r = l;
+            runStereo (core, l, r);
+            // Let the integrator itself empty first (a few ms), then measure 50 ms.
+            const std::size_t settle = static_cast<std::size_t> (0.005 * fs);
+            const std::size_t span = static_cast<std::size_t> (0.05 * fs);
+            float zl = 0.0f, zr = 0.0f;
+            float* chans[2] = { &zl, &zr };
+            for (std::size_t i = 0; i < settle; ++i) { zl = zr = 0.0f; core.process (chans, 2, 1); }
+            const double a = core.getLevelDb ();
+            for (std::size_t i = 0; i < span; ++i) { zl = zr = 0.0f; core.process (chans, 2, 1); }
+            const double b = core.getLevelDb ();
+            const double rate = (a - b) / (static_cast<double> (span) / fs);
+            std::printf ("info: %.1f kHz release rate %.2f dB/s (expected 180)\n", fs / 1000.0, rate);
+            CHECK_NEAR (rate, 180.0, 180.0 * 0.02);
+        }
+
+        // Audio input high-pass: -3 dB at 7.23 Hz, flat at 1 kHz. Measured on a unity
+        // setting (slope 1), last second of 3 s.
+        {
+            auto gainAt = [&] (double hz) {
+                rto119::CompanderCore core;
+                core.prepare (fs);
+                rto119::Parameters p;
+                p.amount = 0.0f;
+                core.setParameters (p);
+                std::vector<float> l = makeSineAt (3 * sec, 0.1f, hz, fs);
+                std::vector<float> in = l;
+                std::vector<float> r = l;
+                runStereo (core, l, r);
+                return rmsDb (l, 2 * sec, 3 * sec) - rmsDb (in, 2 * sec, 3 * sec);
+            };
+            const double g7 = gainAt (7.23);
+            const double g1k = gainAt (1000.0);
+            std::printf ("info: %.1f kHz input high-pass: 7.23 Hz %.3f dB, 1 kHz %.4f dB\n",
+                         fs / 1000.0, g7, g1k);
+            CHECK_NEAR (g7, -3.01, 0.3);
+            CHECK_NEAR (g1k, 0.0, 0.01);
+        }
+
+        // Detector high-pass: a 31.2 Hz tone reads 3 dB lower than a 1 kHz tone of the same level.
+        {
+            auto levelAt = [&] (double hz) {
+                rto119::CompanderCore core;
+                core.prepare (fs);
+                rto119::Parameters p;
+                p.amount = 0.0f;
+                core.setParameters (p);
+                std::vector<float> l = makeSineAt (2 * sec, ampFromRmsDb (-20.0), hz, fs);
+                std::vector<float> r = l;
+                // Read the peak detected level over the last 0.5 s (the detector ripples at 2f).
+                double peak = -1000.0;
+                for (std::size_t s = 0; s < l.size (); s += 64)
+                {
+                    const int len = static_cast<int> (std::min<std::size_t> (64, l.size () - s));
+                    float* chans[2] = { l.data () + s, r.data () + s };
+                    core.process (chans, 2, len);
+                    if (s >= l.size () - sec / 2)
+                        peak = std::max (peak, static_cast<double> (core.getLevelDb ()));
+                }
+                return peak;
+            };
+            const double d = levelAt (31.2) - levelAt (1000.0);
+            std::printf ("info: %.1f kHz detector at 31.2 Hz vs 1 kHz: %.3f dB\n", fs / 1000.0, d);
+            // Peak of a 12 ms RMS at 31 Hz ripples above the mean, so allow a wider band.
+            CHECK (d <= -1.5 && d >= -4.0);
+        }
+    }
+}
+
 } // namespace
 
 int main()
@@ -803,6 +1029,10 @@ int main()
     testIronNoDc ();
     testIronReset ();
     testIronChannelsIndependent ();
+    testFastAttackSteepEdge ();
+    testFastAttackLimitIsActive ();
+    testAttackTimeSampleRates ();
+    testSampleRates ();
 
     if (g_failures == 0)
     {
